@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+
+'''
+Drop any site within n bp of the span of an InDel. Range is defined as POS to
+POS+rlen-1 (as stored by htslib). Reads BCF from STDIN (from bcftools -O u, or
+-O b) and prints all remaining records unchanged as uncompressed BCF (like
+-O u), to STDOUT. Adds two header lines with indelgap version and command.
+Input must be sorted by CHROM and POS (bcftools sort; this is not checked). Not
+suited for gVCFs due to REF block structure.
+'''
+
+
+
+## METADATA
+__author__ = 'Moritz Blumer with Claude Opus 5.5, 2026'
+__version__ = '1.0'
+__email__ = 'lmb215@cam.ac.uk'
+
+
+
+## IMPORT PACKAGES
+import io
+import sys
+import gzip
+import zlib
+import struct
+import argparse
+
+
+
+## SETTINGS
+
+# I/O stream buffer size
+BUFFER_SIZE_MB = 1
+
+# BGZF max. data bytes per block
+BGZF_MAX_BLOCK_SIZE = 0xff00
+
+# BGZF block header
+BGZF_BLOCK_HEADER = b'\x1f\x8b\x08\x04\0\0\0\0\0\xff\x06\0BC\x02\0'
+
+# BGZF EOF block (marks end of BGZF file)
+BGZF_EOF_BLOCK = bytes.fromhex(
+        '1f8b08040000000000ff0600424302001b0003000000000000000000',
+    )
+
+
+
+## FUNCTIONS
+
+def is_indel(ref, alt):
+    '''
+    Returns True if htslib/bcftools would classify an ALT as InDel
+    '''
+
+    # ignore symbolic alleles (<...>), breakends ([, ], .), spanning deletions
+    # (*), missing ALT (.) and single-base SNPs
+    # indel = False for any of these variant types
+    if alt[0] in b'<[].*' or alt[-1] in b'[].' or len(ref) == len(alt) == 1:
+        return False
+
+    # turn uppercase
+    ref, alt = ref.upper(), alt.upper()
+
+    # count how many leading bases are shared by REF and ALT
+    shared_len = 0
+    while (shared_len < len(ref) and shared_len < len(alt)
+           and ref[shared_len] == alt[shared_len]):
+        shared_len += 1
+
+    # indel = True if length differs between REF and ALT
+    if shared_len == len(ref) or shared_len == len(alt):
+        return len(ref) != len(alt)
+
+    # fetch index of last base of each allele
+    ref_end, alt_end = len(ref) - 1, len(alt) - 1
+
+    # determine shared suffix
+    while (ref_end > shared_len and alt_end > shared_len
+           and ref[ref_end] == alt[alt_end]):
+        ref_end -= 1
+        alt_end -= 1
+
+    # htslib rule: indel if exactly one allele is trimmed down to a single base
+    # and that base matches the other allele's last remaining base; otherwise
+    # the variant is an SNP, MNP or complex
+    ref_single = ref_end == shared_len
+    alt_single = alt_end == shared_len
+    indel = ref_single != alt_single and ref[ref_end] == alt[alt_end]
+    return indel
+
+
+def read_bcf(stream, write, gap):
+    '''
+    Write BCF header, per record yields (chrom, start, end, is_indel, bytes)
+    '''
+
+    ## HEADER
+
+    # parse magic string (file type/version) and size of header in bytes
+    magic, header_byte_size = struct.unpack('<5sI', stream.read(9))
+
+    # print error if input is not BCF
+    if magic != b'BCF\x02\x02':
+        sys.exit(
+            '[ERROR]: Input must be BCF (from bcftools [...] -O u)',
+        )
+
+    # parse header text
+    text = stream.read(
+        header_byte_size,
+    )
+
+    # locate CHROM header line
+    chrom_line_start = text.find(b'\n#CHROM') + 1
+
+    # insert indelgap header lines
+    text = (
+        text[:chrom_line_start]
+        + (f'##indelgapVersion={__version__}\n'
+           f'##indelgapCommand=indelgap -g {gap}\n').encode()
+        + text[chrom_line_start:]
+    )
+
+    # write header
+    write(
+        magic \
+        + struct.pack('<I', len(text)) \
+        + text,
+    )
+
+
+    ## RECORDS
+
+    # traverse records reading 8-byte length prefix first
+    while record_head := stream.read(8):
+
+        # parse byte sizes of shared and individual fields and read record
+        record = stream.read(
+            sum(struct.unpack('<II', record_head)),
+        )
+
+        # extract only relevant information
+        chrom, pos, rlen, n_allele = struct.unpack_from(
+            '<iii6xH',
+            record,
+        )
+
+        # initialize list of focal fields required to assess whether record is
+        # indel and the initial offset
+        focal_fields, offset = [], 24
+
+        # read ID, REF and ALT (records without ALT are REF sites)
+        for _ in range(n_allele + 1 if n_allele > 1 else 0):
+
+            # read byte length and update offset
+            allele_size = record[offset] >> 4
+            offset += 1
+
+            # long string: length encoded as typed integer
+            if allele_size == 15:
+
+                # fetch byte length
+                len_field_byte_len = (1, 2, 4)[(record[offset] & 0xF) - 1]
+
+                # fetch actual allele length/size
+                allele_size = int.from_bytes(
+                    record[offset + 1:offset + 1 + len_field_byte_len],
+                    'little',
+                )
+
+                # update offset
+                offset += 1 + len_field_byte_len
+
+            # add the string (ID, REF or ALT allele) to focal fields
+            focal_fields.append(
+                record[offset:offset + allele_size].rstrip(b'\0'),
+            )
+
+            # update offset
+            offset += allele_size
+
+        # assess whether record is an indel
+        indel = any(
+            is_indel(focal_fields[1], alt) for alt in focal_fields[2:]
+        )
+
+        yield chrom, pos, pos + rlen - 1, indel, record_head + record
+
+
+def bgzf_writer(out):
+    '''
+    Return write() and close() functions that write BGZF with uncompressed
+    blocks to out (as bcftools -O u)
+    '''
+
+    # initialize buffer
+    buffer = bytearray()
+
+    # define functions
+    def write_block(size):
+        '''
+        Write first size bytes of buffer as one uncompressed BGZF block
+        '''
+
+        # take block data from buffer
+        block_data = bytes(buffer[:size])
+        del buffer[:size]
+
+        # header, total block size - 1, uncompressed deflate block (final-block
+        # flag, length, inverted length), data, then CRC32 and data length
+        out.write(
+            BGZF_BLOCK_HEADER
+            + struct.pack('<HBHH', size + 30, 1, size, size ^ 0xffff)
+            + block_data
+            + struct.pack('<II', zlib.crc32(block_data), size)
+        )
+
+    def write(data):
+        '''
+        Add data to the buffer and write every full block
+        '''
+
+        # add data
+        buffer.extend(data)
+
+        # write if block size would otherwise be exceeded
+        while len(buffer) >= BGZF_MAX_BLOCK_SIZE:
+            write_block(BGZF_MAX_BLOCK_SIZE)
+
+    def close():
+        '''
+        Write remaining data and EOF block and flush
+        '''
+
+        # check if buffer is non-empty
+        if buffer:
+            write_block(len(buffer))
+
+        # write and flush
+        out.write(BGZF_EOF_BLOCK)
+        out.flush()
+
+    return write, close
+
+
+def gap_filter(records, gap, write):
+    '''
+    Write all site records that are not within the range of an InDel + gap
+    '''
+
+    # initialise list of held-back records, current chromosome and indel end
+    held_back_lst = []
+    chrom = None
+    mask_end = -1
+
+    def write_output(pos):
+        '''
+        Write held records ending more than gap bp before pos, drop the rest
+        '''
+
+        # write records out of reach of pos, drop records within reach
+        for held_end, held_data in held_back_lst:
+            if held_end + gap < pos:
+                write(held_data)
+
+        # clear held-back records
+        held_back_lst.clear()
+
+    # traverse records
+    for record_chrom, start, end, indel, record_bytes in records:
+
+        # new chromosome:
+        if record_chrom != chrom:
+
+            # write all held records
+            write_output(float('inf'))
+
+            # reset chrom and mask
+            chrom, mask_end = record_chrom, -1
+
+        # write held records that no InDel from here on can reach (keeps the
+        # buffer small)
+        while held_back_lst and held_back_lst[0][0] + gap < start:
+            write(held_back_lst.pop(0)[1])
+
+        # InDel: decide on all held records, then extend the mask forwards
+        if indel:
+            write_output(start)
+            mask_end = max(mask_end, end + gap)
+
+        # hold record unless masked (an InDel always masks itself)
+        if start > mask_end:
+            held_back_lst.append((end, record_bytes))
+
+    # end of input: write all held records
+    write_output(float('inf'))
+
+
+## MAIN
+
+def main():
+    '''
+    Parse -g and run filter from STDIN to STDOUT
+    '''
+
+    # initiate argument parser
+    parser = argparse.ArgumentParser(
+        description=f'indelgap {__version__}\n\nDrop any site within n bp of'
+                     ' the span of an InDel',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+
+    # add -g/--gap
+    parser.add_argument(
+        '-g', '--gap',
+        dest='gap',
+        type=int,
+        default=5,
+        metavar='INT',
+        help='gap in bp [default: 5]')
+
+    # parse
+    gap = parser.parse_args().gap
+
+    # read BGZF-wrapped BCF from STDIN
+    inp = io.BufferedReader(
+        gzip.GzipFile(
+            fileobj=open(
+                0,
+                'rb',
+                BUFFER_SIZE_MB << 20,
+                closefd=False,
+                ),
+            ),
+        BUFFER_SIZE_MB << 20,
+    )
+
+    # write uncompressed BGZF to STDOUT
+    write, close = bgzf_writer(
+        open(
+            1,
+            'wb',
+            BUFFER_SIZE_MB << 20,
+            closefd=False,
+        ),
+    )
+
+    # initiate reader
+    bcf_stream = read_bcf(
+        inp,
+        write,
+        gap,
+    )
+
+    # apply gap filter
+    gap_filter(
+        bcf_stream,
+        gap,
+        write,
+    )
+
+    # write last block
+    close()
+
+
+
+## EXECUTE
+
+if __name__ == '__main__':
+    try:
+        main()
+    except BrokenPipeError:
+        sys.stderr.close()
+    except (gzip.BadGzipFile, struct.error):
+        sys.exit(
+            '[ERROR]: Input must be BCF (from bcftools [...] -O u)',
+        )
