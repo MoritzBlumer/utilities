@@ -37,8 +37,8 @@ Efficient and slim tool to plug into bcftools streams to drop sites within n bp 
 - adds two header lines (indelgap version and indelgap command)
 - input must be sorted by CHROM and POS (e.g. with ```bcftools sort```) (this is not checked by ```indelgap```)
 - Not suited for gVCFs because the gVCF REF block structure breaks the filtering logic
-- developed as a replacement for ```bcftools filter --SnpGap```, which does not drop other types of sites (e.g. it cannot be used to filter both snp and monomorphic/ref sites, which makes equal treatment of variant and invariant sites for π/dXY challenging
-- ```indelgap``` furthermore fixes a bug in ```bcftools filter --SnpGap``` where some SNPs within an InDel ranges can sometimes be missed
+- developed as a replacement for ```bcftools filter --SnpGap```, which does not drop other types of sites (e.g. it cannot be used to filter both snp and monomorphic/ref sites, which makes equal treatment of variant and invariant sites for π/dXY challenging)
+- ```indelgap``` furthermore fixes a bug in ```bcftools filter --SnpGap``` where some SNPs within an InDel range can sometimes be missed
 
 
 ## ```type_winpca_locus.py```
