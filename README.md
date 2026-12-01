@@ -27,6 +27,20 @@ Simple script to count missing (.), A, C, G, T alleles per site from a VCF.
 - set '-h' flag to output a header line
 
 
+## ```indelgap```
+
+Efficient and slim tool to plug into bcftools streams to drop sites within n bp of any InDel range.
+- range is defined as POS to POS+rlen-1 (as stored by htslib)
+- reads BCF from STDIN (from ```bcftools -O u```, or ```-O b```)
+- one optional argument ```-g/--gap``` defining gap size (default: ```5```)
+- prints all remaining records unchanged as uncompressed BCF (like ```-O u```) to STDOUT
+- adds two header lines (indelgap version and indelgap command)
+- input must be sorted by CHROM and POS (e.g. with ```bcftools sort```) (this is not checked by ```indelgap```)
+- Not suited for gVCFs because the gVCF REF block structure breaks the filtering logic
+- developed as a drop-in replacement for ```bcftools view --SnpGap```, which does not drop other types of sites (e.g. it cannot be used to filter both snp and monomorphic/ref sites, which makes equal treatment of variant and invariant sites for π/dXY challenging
+- ```indelgap``` furthermore fixes a bug in ```bcftools view --SnpGap``` where some SNPs within an InDel ranges can sometimes be missed
+
+
 ## ```type_winpca_locus.py```
 
 Script to genotype PC values in a single WinPCA output window using two thresholds.
